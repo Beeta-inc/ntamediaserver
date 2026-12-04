@@ -36,7 +36,9 @@ export async function getLiveOrigin(forceRefresh = false) {
   // 1. Check Secondary Firebase Firestore Coordinator (instant real-time phone registry, zero CDN delay)
   try {
     const fsRes = await fetch(SYNC_FIRESTORE_URL, {
-      headers: { "Accept": "application/json" }
+      headers: { "Accept": "application/json", "Cache-Control": "no-cache" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(4000)
     });
     if (fsRes.ok) {
       const fsData = await fsRes.json();

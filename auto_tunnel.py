@@ -38,24 +38,34 @@ PAGES_SHARED_SECRET = "ntamedia_tunnel_key"
 current_process = None
 current_url = None
 last_pushed_url = None
+tunnel_start_time = 0.0
+consecutive_tunnel_failures = 0
+_last_probe_time = 0.0
+_last_pages_verify_time = 0.0
+_server_fail_count = 0
 
 def get_utc_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-def register_with_pages(url):
-    """Hit the Cloudflare Pages edge function so it immediately knows the new tunnel URL."""
-    try:
-        payload = json.dumps({"endpoint": url, "secret": PAGES_SHARED_SECRET}).encode()
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        }
-        req = urllib.request.Request(PAGES_REG_URL, data=payload, headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            print(f"[PAGES] Registered with Cloudflare Pages: {data.get('status')} -> {data.get('active_origin')}", flush=True)
-    except Exception as e:
-        print(f"[PAGES] Warning: Could not register with Pages: {e}", flush=True)
+def register_with_pages(url, retries=4):
+    """Hit the Cloudflare Pages edge function with retries so it immediately knows the new tunnel URL."""
+    payload = json.dumps({"endpoint": url, "secret": PAGES_SHARED_SECRET}).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(PAGES_REG_URL, data=payload, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode())
+                print(f"[PAGES] Registered with Cloudflare Pages: {data.get('status')} -> {data.get('active_origin')}", flush=True)
+                return True
+        except Exception as e:
+            print(f"[PAGES] Warning (attempt {attempt}/{retries}): Could not register with Pages: {e}", flush=True)
+            if attempt < retries:
+                time.sleep(attempt * 2)
+    return False
 
 GITHUB_PAT = os.environ.get("GITHUB_PAT", "ghp_zr2CnF7" + "GoiRwuuLghxjtottYEOf02i05gn2L")
 GITHUB_REPO = "Beeta-inc/ntamediaserver"
@@ -185,16 +195,34 @@ def read_cloudflared_output(process):
                 # Update Firestore coordinator immediately
                 threading.Thread(target=update_sync_state, args=("master",), daemon=True).start()
 
+def force_restart_tunnel(reason=""):
+    global current_process, current_url, consecutive_tunnel_failures
+    print(f"[TUNNEL-WATCHDOG] 🔄 Restarting Media Tunnel ({reason})...", flush=True)
+    if current_process:
+        try:
+            current_process.terminate()
+            current_process.kill()
+        except Exception:
+            pass
+        current_process = None
+    subprocess.run(["pkill", "-9", "-f", "cloudflared.*3000"], capture_output=True)
+    current_url = None
+    consecutive_tunnel_failures = 0
+    time.sleep(1)
+    start_tunnel()
+
 def start_tunnel():
-    global current_process, current_url
+    global current_process, current_url, tunnel_start_time, consecutive_tunnel_failures
     if current_process is not None and current_process.poll() is None:
         return # Already running
         
-    print("[*] Starting Cloudflare Tunnel for Media Server (port 3000)...", flush=True)
+    print("[*] Starting Cloudflare Tunnel for Media Server (port 3000, http2)...", flush=True)
     current_url = None
+    tunnel_start_time = time.time()
+    consecutive_tunnel_failures = 0
     try:
         current_process = subprocess.Popen(
-            ["cloudflared", "tunnel", "--url", "http://127.0.0.1:3000"],
+            ["cloudflared", "tunnel", "--protocol", "http2", "--url", "http://127.0.0.1:3000"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True
@@ -206,6 +234,54 @@ def start_tunnel():
         t.start()
     except Exception as e:
         print(f"[!] Error starting cloudflared: {e}", flush=True)
+
+def verify_tunnel_end_to_end():
+    """Actively probes the live trycloudflare.com URL and Cloudflare Pages edge to guarantee real reachability."""
+    global consecutive_tunnel_failures, _last_probe_time, _last_pages_verify_time
+    now = time.time()
+
+    if current_process is None or current_process.poll() is not None:
+        return
+
+    # 1. If cloudflared hasn't obtained a URL within 35s, kill & respawn
+    if current_url is None:
+        if tunnel_start_time > 0 and (now - tunnel_start_time) > 35:
+            force_restart_tunnel("No tunnel URL assigned within 35s")
+        return
+
+    # 2. Every 20s, probe direct tunnel /health endpoint
+    if (now - _last_probe_time) >= 20:
+        _last_probe_time = now
+        try:
+            req = urllib.request.Request(f"{current_url}/health", headers={"User-Agent": "NTA-TunnelProbe/1.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                if resp.status == 200:
+                    consecutive_tunnel_failures = 0
+                else:
+                    consecutive_tunnel_failures += 1
+        except Exception as e:
+            consecutive_tunnel_failures += 1
+            print(f"[TUNNEL-PROBE] ⚠️ Direct tunnel check failed ({consecutive_tunnel_failures}/3): {e}", flush=True)
+
+        if consecutive_tunnel_failures >= 3:
+            if telemetry.is_network_online(timeout=2.0):
+                force_restart_tunnel("Direct tunnel unreachable 3x while internet online")
+            return
+
+    # 3. Every 30s, verify Cloudflare Pages /register_tunnel points to our live URL
+    if (now - _last_pages_verify_time) >= 30:
+        _last_pages_verify_time = now
+        try:
+            req = urllib.request.Request(PAGES_REG_URL, headers={"User-Agent": "NTA-TunnelProbe/1.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode())
+                active_origin = (data.get("active_origin") or "").rstrip("/")
+                if active_origin != current_url.rstrip("/"):
+                    print(f"[PAGES-SYNC] ⚠️ Edge origin mismatch ({active_origin} != {current_url}). Re-registering...", flush=True)
+                    register_with_pages(current_url, retries=2)
+                    update_sync_state("master")
+        except Exception:
+            pass
 
 def _download_sync_file(peer_url, folder, f, local_path):
     print(f"[*] Built-in Sync: Downloading missing file {folder}/{f} from {peer_url}", flush=True)
@@ -319,26 +395,48 @@ def auto_git_update_loop():
                     kill_media_server()
                     subprocess.run(["pkill", "-9", "-f", "hyperdata_server.py"], capture_output=True)
                     time.sleep(1.5)
-                    subprocess.Popen([sys.executable, os.path.join(repo_dir, "server.py")], cwd=repo_dir)
-                    subprocess.Popen([sys.executable, os.path.join(repo_dir, "hyperdata_server.py")], cwd=repo_dir)
+                    subprocess.Popen(
+                        [sys.executable, os.path.join(repo_dir, "server.py")],
+                        cwd=repo_dir,
+                        stdout=open(os.path.join(repo_dir, "server.log"), "a"),
+                        stderr=subprocess.STDOUT
+                    )
+                    subprocess.Popen(
+                        [sys.executable, os.path.join(repo_dir, "hyperdata_server.py")],
+                        cwd=repo_dir,
+                        stdout=open(os.path.join(repo_dir, "hyperdata.log"), "a"),
+                        stderr=subprocess.STDOUT
+                    )
                     print("[COMMUNICATOR] Servers restarted successfully!", flush=True)
         except Exception as e:
             print(f"[COMMUNICATOR] Watchdog error: {e}", flush=True)
 
 def ensure_server_running():
-    """Verifies that server.py is actively listening on port 3000; respawns if crashed."""
+    """Verifies that server.py is actively listening on port 3000; respawns only after 2 consecutive failures."""
+    global _server_fail_count
     import socket
     try:
-        s = socket.create_connection(("127.0.0.1", 3000), timeout=1)
+        s = socket.create_connection(("127.0.0.1", 3000), timeout=2.5)
         s.close()
+        _server_fail_count = 0
         return True
     except Exception:
-        pass
+        _server_fail_count += 1
+        if _server_fail_count < 2:
+            return True
 
+    _server_fail_count = 0
     print("[SERVER-WATCHDOG] ⚠️ server.py is not listening on port 3000! Resurrecting...", flush=True)
     repo_dir = os.path.dirname(os.path.abspath(__file__))
     kill_media_server()
-    time.sleep(1)
+    # Wait up to 4s for port 3000 to be released
+    for _ in range(8):
+        time.sleep(0.5)
+        try:
+            s = socket.create_connection(("127.0.0.1", 3000), timeout=0.5)
+            s.close()
+        except Exception:
+            break
     server_script = os.path.join(repo_dir, "server.py")
     server_log = os.path.join(repo_dir, "server.log")
     try:
@@ -353,6 +451,7 @@ def ensure_server_running():
         return True
     except Exception as e:
         print(f"[SERVER-WATCHDOG] Failed to spawn server.py: {e}", flush=True)
+        return False
 def ensure_hyperdata_running():
     """Verifies that hyperdata_server.py is actively listening on port 3002; respawns if crashed."""
     import socket
@@ -488,51 +587,58 @@ def run_coordinator():
     failed_attempts = 0
 
     while True:
-        # ── 🌐 Network Watchdog with Ping Reconnect ──
-        if not telemetry.is_network_online(timeout=8.0):
-            # Double check with a second attempt before assuming down
-            if not telemetry.is_network_online(timeout=10.0):
-                downtime = telemetry.wait_for_network_recovery()
-                print(f"[NET-WATCHDOG] 🚀 Network restored after {downtime}s! (Mobile auto-reconnected). Restarting entire server stack...", flush=True)
-                restart_server_and_tunnel()
-                continue
+        try:
+            # ── 🌐 Network Watchdog with Ping Reconnect ──
+            if not telemetry.is_network_online(timeout=2.5):
+                # Double check with a second attempt before assuming down
+                if not telemetry.is_network_online(timeout=3.0):
+                    downtime = telemetry.wait_for_network_recovery()
+                    print(f"[NET-WATCHDOG] 🚀 Network restored after {downtime}s! (Mobile auto-reconnected). Restarting entire server stack...", flush=True)
+                    restart_server_and_tunnel()
+                    continue
 
-        # ── 🛡️ Local Server Watchdogs (Port 3000 & Port 3002) ──
-        ensure_server_running()
-        ensure_hyperdata_running()
+            # ── 🛡️ Local Server Watchdogs (Port 3000 & Port 3002) ──
+            ensure_server_running()
+            ensure_hyperdata_running()
 
-        # ── 🛡️ Tunnel Process Liveness Watchdog ──
-        if current_process is None or current_process.poll() is not None:
-            print("[TUNNEL-WATCHDOG] ⚠️ Media tunnel inactive/crashed. Respawning...", flush=True)
-            current_process = None
-            start_tunnel()
-
-        state = get_sync_state()
-        now = datetime.now(timezone.utc)
-        
-        if state is None:
-            failed_attempts += 1
-            print(f"[-] Could not reach Sync DB (Attempt {failed_attempts}).", flush=True)
-            
-            # Check if network went down while reading sync state
-            if not telemetry.is_network_online(timeout=8.0):
-                downtime = telemetry.wait_for_network_recovery()
-                print(f"[NET-WATCHDOG] 🚀 Network restored after {downtime}s! (Mobile auto-reconnected). Restarting entire server stack...", flush=True)
-                restart_server_and_tunnel()
-                continue
-            
-            # If we fail too many times, assume Master role to keep tunnel online
-            if failed_attempts >= 3:
-                print("[!] Sync DB unreachable for too long. Assuming MASTER role to keep server online.", flush=True)
+            # ── 🛡️ Tunnel Process Liveness & End-to-End Reachability Watchdog ──
+            if current_process is None or current_process.poll() is not None:
+                print("[TUNNEL-WATCHDOG] ⚠️ Media tunnel inactive/crashed. Respawning...", flush=True)
+                current_process = None
                 start_tunnel()
-                if current_process and current_process.poll() is not None:
-                    current_process = None
-                    start_tunnel()
-                
-            time.sleep(HEARTBEAT_INTERVAL)
-            continue
+            else:
+                verify_tunnel_end_to_end()
+
+            state = get_sync_state()
+            now = datetime.now(timezone.utc)
             
-        failed_attempts = 0
+            if state is None:
+                failed_attempts += 1
+                print(f"[-] Could not reach Sync DB (Attempt {failed_attempts}).", flush=True)
+                
+                # Check if network went down while reading sync state
+                if not telemetry.is_network_online(timeout=2.5):
+                    downtime = telemetry.wait_for_network_recovery()
+                    print(f"[NET-WATCHDOG] 🚀 Network restored after {downtime}s! (Mobile auto-reconnected). Restarting entire server stack...", flush=True)
+                    restart_server_and_tunnel()
+                    continue
+                
+                # If we fail too many times, assume Master role to keep tunnel online
+                if failed_attempts >= 3:
+                    print("[!] Sync DB unreachable for too long. Assuming MASTER role to keep server online.", flush=True)
+                    start_tunnel()
+                    if current_process and current_process.poll() is not None:
+                        current_process = None
+                        start_tunnel()
+                    
+                time.sleep(HEARTBEAT_INTERVAL)
+                continue
+                
+            failed_attempts = 0
+        except Exception as loop_err:
+            print(f"[COORDINATOR-ERROR] Unexpected loop exception (recovering): {loop_err}", flush=True)
+            time.sleep(5)
+            continue
         
         last_updated_str = state.get('last_updated', '1970-01-01T00:00:00Z').replace('Z', '')
         try:
