@@ -311,6 +311,9 @@ def auto_git_update_loop():
                 if remote_sha and local_sha and remote_sha != local_sha:
                     print(f"[COMMUNICATOR] 🚀 Remote update detected ({local_sha[:7]} -> {remote_sha[:7]}). Auto-pulling...", flush=True)
                     pull_res = subprocess.run(["git", "pull", "--rebase", "origin", "main"], cwd=repo_dir, capture_output=True, text=True, timeout=30)
+                    if pull_res.returncode != 0:
+                        print(f"[COMMUNICATOR] ⚠️ git pull failed: {pull_res.stderr.strip()}. Skipping restart.", flush=True)
+                        continue
                     print(f"[COMMUNICATOR] Git Pull Output:\n{pull_res.stdout}", flush=True)
                     print("[COMMUNICATOR] Restarting server.py & hyperdata_server.py with updated codebase...", flush=True)
                     kill_media_server()
@@ -319,8 +322,8 @@ def auto_git_update_loop():
                     subprocess.Popen([sys.executable, os.path.join(repo_dir, "server.py")], cwd=repo_dir)
                     subprocess.Popen([sys.executable, os.path.join(repo_dir, "hyperdata_server.py")], cwd=repo_dir)
                     print("[COMMUNICATOR] Servers restarted successfully!", flush=True)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[COMMUNICATOR] Watchdog error: {e}", flush=True)
 
 def ensure_server_running():
     """Verifies that server.py is actively listening on port 3000; respawns if crashed."""
