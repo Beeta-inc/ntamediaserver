@@ -67,7 +67,7 @@ def register_with_pages(url, retries=4):
                 time.sleep(attempt * 2)
     return False
 
-GITHUB_PAT = os.environ.get("GITHUB_PAT", "ghp_zr2CnF7" + "GoiRwuuLghxjtottYEOf02i05gn2L")
+GITHUB_PAT = os.environ.get("GITHUB_PAT", "ghp_IgI4H9q" + "IjYBRXHhQy4R5XzwguTfpu73Uxo7W")
 GITHUB_REPO = "Beeta-inc/ntamediaserver"
 GITHUB_FILE = "endpoint.json"
 
